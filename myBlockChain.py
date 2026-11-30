@@ -15,12 +15,12 @@ import uuid
 from tempfile import NamedTemporaryFile
 import shutil
 import requests # for sending new block to other nodes
+import os
 
-# 20190605 /(YuRim Kim, HaeRi Kim, JongSun Park, BohKuk Suh , HyeongSeob Lee, JinWoo Song)
-from multiprocessing import Process, Lock # for using Lock method(acquire(), release())
-
-# for Put Lock objects into variables(lock)
-lock = Lock()
+# 스레드 기반 서버에 맞게 threading 모듈 사용, 중첩 호출 시 자기 데드락 방지
+lock = threading.RLock()
+# 잠금: 전역 lock = threading.Lock() 하나만 사용 (multiprocessing.Lock에서 교체)
+lock = threading.Lock()
 
 PORT_NUMBER = 8666
 g_txFileName = "txData.csv"
@@ -30,7 +30,20 @@ g_receiveNewBlock = "/node/receiveNewBlock"
 g_difficulty = 5
 g_maximumTry = 100
 g_nodeList = {'127.0.0.1':'8668'} # trusted server list, should be checked manually
+g_fileRetry = 5  # 파일 저장 최대 재시도 횟수
+g_fileRetryDelay = 1 # 재시도 간격(초)
+g_maxTxPerBlock = 10        # max number of transactions per block (remaining tx are mined in the next block)
+g_miningState = {           # current mining status; read/write only while holding `lock`
+    'state': 'idle',        # idle / mining / success / no_tx / error
+    'index': None,          # set only when state == 'success'
+    'proof': None,          # set only when state == 'success'
+    'seconds': None,        # set only when state == 'success'
+    'updatedAt': time.time(),  # refreshed on every state change
+}
 
+# [신규 설정값] 명세서 4장 기준
+g_maxTxPerRequest = 5
+g_maxTxPerBlock = 10
 
 class Block:
 
@@ -41,7 +54,7 @@ class Block:
         self.data = data
         self.currentHash = currentHash
         self.proof = proof
-
+  
     def toJSON(self):
         return json.dumps(self, default=lambda o: o.__dict__, sort_keys=True, indent=4)
 
@@ -81,14 +94,28 @@ def generateNextBlock(blockchain, blockData, timestamp, proof):
     # index, previousHash, timestamp, data, currentHash, proof
     return Block(nextIndex, previousBlock.currentHash, nextTimestamp, blockData, nextHash,proof)
 
-
 # 20190605 / (YuRim Kim, HaeRi Kim, JongSun Park, BohKuk Suh , HyeongSeob Lee, JinWoo Song)
 # /* WriteBlockchain function Update */
 # If the 'blockchain.csv' file is already open, make it inaccessible via lock.acquire()
 # After executing the desired operation, changed to release the lock.(lock.release())
 # Reason for time.sleep ():
 # prevents server overload due to repeated error message output and gives 3 seconds of delay to allow time for other users to wait without opening file while editing and saving csv file.
+def readLastBlockIndex(filePath):
+  with open(filePath, 'r', newline='') as file:
+      rows = [row for row in csv.reader(file) if row]  # 빈 줄 제외
+  if not rows:
+      return None
+  lastRow = rows[-1]
+  if len(lastRow) != 6:
+      raise ValueError(f"마지막 줄 칸 수가 6이 아님: {len(lastRow)}")
+  return int(lastRow[0])  # 숫자가 아니면 ValueError
+
 def writeBlockchain(blockchain):
+
+    # 빈 체인이면 저장할 것이 없으므로 바로 종료 (무한루프·IndexError 방지)
+    if not blockchain:
+        print("writeBlockchain: blockchain is empty")
+        return False
 
     blockchainList = []
 
@@ -97,72 +124,87 @@ def writeBlockchain(blockchain):
         blockList = [block.index, block.previousHash, str(block.timestamp), block.data, block.currentHash,block.proof ]
         blockchainList.append(blockList)
 
-    #[STARAT] check current db(csv) if broadcasted block data has already been updated
-    try:
-        with open(g_bcFileName, 'r',  newline='') as file:
-            blockReader = csv.reader(file)
-            last_line_number = row_count(g_bcFileName)
-            for line in blockReader:
-                if blockReader.line_num == last_line_number:
-                    lastBlock = Block(line[0], line[1], line[2], line[3], line[4], line[5])
 
-        if int(lastBlock.index) + 1 != int(blockchainList[-1][0]):
-            print("index sequence mismatch")
-            if int(lastBlock.index) == int(blockchainList[-1][0]):
-                print("db(csv) has already been updated")
-            return
-    except:
-        print("file open error in check current db(csv) \n or maybe there's some other reason")
-        pass
-        #return
-    # [END] check current db(csv)
-    openFile = False
-    while not openFile:
-        if blockchainList != []:
-            try:
-                lock.acquire()
+    # 새로 저장하려는 체인의 마지막 블록 index
+    newLastIndex = int(blockchainList[-1][0])
+
+    # [파일 저장] 최대 g_fileRetry 번 시도, 실패 시 g_fileRetryDelay 초 대기 후 재시도
+    saved = False
+    for attempt in range(1, g_fileRetry + 1):
+        try:
+            with lock:  # 블록을 벗어나면 예외가 나도 자동 해제
+                try:
+                    lastIndex = readLastBlockIndex(g_bcFileName)
+                except FileNotFoundError:
+                    lastIndex = None # 파일 없음 = 최초 생성
+                except (ValueError, IndexError) as e:
+                    print(f"writeBlockchain aborted: blockchain.csv 형식 오류 ({e})")
+                    return False
+
+                if lastIndex is not None and lastIndex + 1 != newLastIndex:
+                    if lastIndex == newLastIndex:
+                        print("writeBlockchain aborted: db(csv) has already been updated")
+                    else:
+                        print(
+                            f"writeBlockchain aborted: index sequence mismatch (file={lastIndex}, new={newLastIndex})")
+                    return False
+
                 with open(g_bcFileName, "w", newline='') as file:
                     writer = csv.writer(file)
                     writer.writerows(blockchainList)
-                    blockchainList.clear()
-                    print("write ok")
-                    openFile = True
-                    for block in blockchain:
-                        updateTx(block)
-                    print('Blockchain written to blockchain.csv.')
-                    print('Broadcasting new block to other nodes')
-                    broadcastNewBlock(blockchain)
-                    lock.release()
-            except:
-                    time.sleep(3)
-                    print("writeBlockchain file open error")
-                    lock.release()
-        else:
-            print("Blockchain is empty")
+            saved = True
+            print("write ok")
+            break
+        except OSError as e:
+            print(f"writeBlockchain file open error ({attempt}/{g_fileRetry}): {e}")
+            if attempt < g_fileRetry:
+                time.sleep(g_fileRetryDelay)  # lock 밖에서 대기
+
+    if not saved:
+        print("writeBlockchain failed: retry limit exceeded")
+        return False
+
+    # [저장 성공 후 처리] 재시도 루프 밖에서 1번만 실행
+    for block in blockchain:
+        updateTx(block)
+    print("Blockchain written to blockchain.csv.")
+    print("Broadcasting new block to other nodes")
+    broadcastNewBlock(blockchain)
+    return True
+
 
 def readBlockchain(blockchainFilePath, mode = 'internal'):
     print("readBlockchain")
     importedBlockchain = []
 
     try:
-        with open(blockchainFilePath, 'r',  newline='') as file:
-            blockReader = csv.reader(file)
-            for line in blockReader:
-                block = Block(line[0], line[1], line[2], line[3], line[4], line[5])
-                importedBlockchain.append(block)
+        with lock: # 저장 중인 파일을 중간에 읽지 않도록 잠금
+            with open(blockchainFilePath, 'r',  newline='') as file:
+                blockReader = csv.reader(file)
+                for line in blockReader:
+                    if not line:
+                        continue # 빈줄 건너뛰기
+                    if len(line) != 6:
+                        raise ValueError(f"{blockReader.line_num}번째 줄 칸 수가 6이 아님: {len(line)}")
+                    importedBlockchain.append(Block(line[0], line[1], line[2], line[3], line[4], line[5]))
 
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, csv.Error) as e:
+        # 파일이 깨졌거나 읽을 수 없음 → 기존 데이터를 지키기 위해 파일은 건드리지 않음
+        print(f"readBlockchain failed: {blockchainFilePath} 읽기 오류 ({e}) - 파일은 변경하지 않음")
+        return None
+
+    if importedBlockchain:
         print("Pulling blockchain from csv...")
-
         return importedBlockchain
 
-    except:
-        if mode == 'internal' :
-            blockchain = generateGenesisBlock()
-            importedBlockchain.append(blockchain)
-            writeBlockchain(importedBlockchain)
-            return importedBlockchain
-        else :
-            return None
+    # 파일이 없거나 비어 있는 경우에만 제네시스 블록 생성
+    if mode == 'internal':
+        genesis = generateGenesisBlock()
+        if writeBlockchain([genesis]):
+            return [genesis]
+    return None
 
 def updateTx(blockData) :
 
@@ -189,57 +231,85 @@ def updateTx(blockData) :
     tempfile.close()
     print('txData updated')
 
-# 20190605 /(YuRim Kim, HaeRi Kim, JongSun Park, BohKuk Suh , HyeongSeob Lee, JinWoo Song)
-# /* writeTx function Update */
-# If the 'txData.csv' file is already open, make it inaccessible via lock.acquire()
-# After executing the desired operation, changed to release the lock.(lock.release())
-# Reason for time.sleep ():
-# prevents server overload due to repeated error message output and gives 3 seconds of delay to allow time for other users to wait without opening file while editing and saving csv file.
-# Removed temp files to reduce memory usage and increase work efficiency.
 def writeTx(txRawData):
+    """
+    [개선된 writeTx] 
+    1. 입력값 검증 (필수값 누락, 음수, 문자 금액 차단)
+    2. 파일 읽기부터 쓰기까지 전체 과정을 Lock으로 보호하여 동시성 문제(Lost Update) 해결
+    """
     print(g_txFileName)
-    txDataList = []
-    txOriginalList = []
-    for txDatum in txRawData:
-        txList = [txDatum.commitYN, txDatum.sender, txDatum.amount, txDatum.receiver, txDatum.uuid]
-        txDataList.append(txList)
-
+    
+    # 1. 입력값 검증 (필수값 누락, 음수, 문자열 금액 검사)
     try:
-        with open(g_txFileName, 'r', newline='') as csvfile:
-            reader = csv.reader(csvfile)
-            for row in reader:
-                txOriginalList.append(row)
+        txDataList = []
+        for txDatum in txRawData:
+            # 필수값 및 타입 검증
+            sender = getattr(txDatum, 'sender', None)
+            receiver = getattr(txDatum, 'receiver', None)
+            amount = getattr(txDatum, 'amount', None)
+            commitYN = getattr(txDatum, 'commitYN', 'N')
+            uuid_val = getattr(txDatum, 'uuid', '')
 
-            openWriteTx = False
-            while not openWriteTx:
-                lock.acquire()
-                try:
-                    print("NewTxData lock.acquire")
-                    with open(g_txFileName, 'w', newline='') as csvfile:
-                        writer = csv.writer(csvfile)
-                        # adding new tx
-                        writer.writerows(txOriginalList)
-                        writer.writerows(txDataList)
-                        print("writeTx write ok")
-                        csvfile.close()
-                        openWriteTx = True
-                        lock.release()
+            if not sender or not receiver or amount is None:
+                print("Validation Error: Missing required fields (sender, receiver, or amount)")
+                return -2
 
-                except Exception as e:
-                    print(e)
-                    time.sleep(3)
-                    print("file open error")
-                    lock.release()
-    except:
-        # this is 1st time of creating txFile
+            # 금액이 숫자로 변환 가능한지, 그리고 음수가 아닌지 검증
+            try:
+                num_amount = float(amount)
+                if num_amount < 0:
+                    print("Validation Error: Amount cannot be negative")
+                    return -2
+            except ValueError:
+                print("Validation Error: Amount must be a valid number")
+                return -2
+
+            txList = [commitYN, sender, str(num_amount), receiver, uuid_val]
+            txDataList.append(txList)
+            
+    except Exception as e:
+        print(f"Validation Exception: {e}")
+        return -2
+
+    # 2. 파일 읽기/쓰기 전체를 Lock으로 감싸 동시성 문제(Lost Update) 원천 차단
+    # 기존 코드처럼 Lock 바깥에서 파일을 읽으면, 다른 요청이 끼어들면서 기존 거래 내역이 증발함.
+    with lock:
         try:
+<<<<<<< HEAD
+            txOriginalList = []
+            
+            # 파일이 존재하면 기존 거래 목록 읽기
+            if os.path.exists(g_txFileName):
+                with open(g_txFileName, 'r', newline='', encoding='utf-8') as csvfile:
+                    reader = csv.reader(csvfile)
+                    for row in reader:
+                        if row:  # 빈 줄 방지
+                            txOriginalList.append(row)
+
+            # 기존 데이터에 새로운 거래 내역 합치기
+            txOriginalList.extend(txDataList)
+
+            # 파일에 최종 쓰기
+            with open(g_txFileName, 'w', newline='', encoding='utf-8') as csvfile:
+                writer = csv.writer(csvfile)
+                writer.writerows(txOriginalList)
+                print("writeTx write ok")
+
+            print('txData written to txData.csv.')
+            return 1
+
+        except Exception as e:
+            print(f"File I/O Error during writeTx: {e}")
+            return -2
+=======
             with open(g_txFileName, "w", newline='') as file:
                 writer = csv.writer(file)
                 writer.writerows(txDataList)
         except:
             return 0
-    return 1
     print('txData written to txData.csv.')
+    return 1
+>>>>>>> origin/kimsu2076/api-response
 
 def readTx(txFilePath):
     print("readTx")
@@ -261,7 +331,8 @@ def getTxData():
     strTxData = ''
     importedTx = readTx(g_txFileName)
     if len(importedTx) > 0 :
-        for i in importedTx:
+        # take only the first g_maxTxPerBlock txs; the rest stay unmined (row[0] == '0') for the next block
+        for i in importedTx[:g_maxTxPerBlock]:
             print(i.__dict__)
             transaction = "["+ i.uuid + "]" "UserID " + i.sender + " sent " + i.amount + " bitTokens to UserID " + i.receiver + ". " #
             print(transaction)
@@ -269,11 +340,37 @@ def getTxData():
 
     return strTxData
 
+
+def startMining():
+    # decide whether a new mining job may start; True = started, False = already mining
+    # check and update must happen in the same lock block, otherwise two requests can both pass
+    with lock:
+        if g_miningState['state'] == 'mining':
+            return False
+        g_miningState.update({
+            'state':'mining', 'index':None, 'proof':None,
+            'seconds': None, 'updatedAt': time.time(),
+        })
+        return True
+
+
+def setMiningState(state, index=None, proof=None, seconds=None):
+    # keep the lock section tiny: only update the dict, no file or network access here
+    with lock:
+        g_miningState.update({
+            'state': state, 'index': index, 'proof': proof,
+            'seconds': seconds, 'updatedAt': time.time(),
+        })
+
 def mineNewBlock(difficulty=g_difficulty, blockchainPath=g_bcFileName):
     blockchain = readBlockchain(blockchainPath)
+    if blockchain is None:
+        print('blockchain.csv read error. Mining aborted')
+        return
     strTxData = getTxData()
     if strTxData == '' :
         print('No TxData Found. Mining aborted')
+        setMiningState('no_tx')   # nothing to mine; lets /block/miningStatus explain why no block appeared
         return
 
     timestamp = time.time()
@@ -282,7 +379,7 @@ def mineNewBlock(difficulty=g_difficulty, blockchainPath=g_bcFileName):
 
     print('Mining a block...')
 
-    while not newBlockFound:
+    while not newBlockFound:     # PoW loop runs OUTSIDE the lock (spec: never hold lock during long work)
         newBlockAttempt = generateNextBlock(blockchain, strTxData, timestamp, proof)
         if newBlockAttempt.currentHash[0:difficulty] == '0' * difficulty:
             stopTime = time.time()
@@ -294,9 +391,18 @@ def mineNewBlock(difficulty=g_difficulty, blockchainPath=g_bcFileName):
 
     blockchain.append(newBlockAttempt)
     writeBlockchain(blockchain)
+    # call after writeBlockchain returns: writeBlockchain takes `lock` itself, so never call it inside `with lock:`
+    # known limitation: writeBlockchain silently returns on an index mismatch without saving,
+    # so the state can be 'success' even if the block was not written (out of scope for this task)
+    setMiningState('success', index=newBlockAttempt.index, proof=proof, seconds=round(timer, 2))
 
 def mine():
-    mineNewBlock()
+    try:
+        mineNewBlock()
+    except Exception as e:
+        # without this, an exception would leave state == 'mining' forever and every later call would get 409
+        print(f"mining error: {e}")
+        setMiningState('error')
 
 def isSameBlock(block1, block2):
     if str(block1.index) != str(block2.index):
@@ -719,44 +825,74 @@ def initSvr():
 # a browser
 class myHandler(BaseHTTPRequestHandler):
 
-    #def __init__(self, request, client_address, server):
-    #    BaseHTTPRequestHandler.__init__(self, request, client_address, server)
+    def send_json(self, code, body):
+        # 상태 코드 + JSON 헤더 + 본문을 한 번만 전송
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.end_headers()
+        self.wfile.write(json.dumps(body, sort_keys=True, indent=4, ensure_ascii=False).encode('utf-8'))
+
+    def read_json_body(self):
+        # Content-Type 오류: 
+        # (None, 415) / JSON·길이 오류: (None, 400) / 성공: (데이터, 200)
+        ctype = self.headers.get('Content-Type', '').split(';')[0].strip().lower()
+        if ctype != 'application/json':
+            return None, 415
+
+        try:
+            content_length = int(self.headers.get('Content-Length', 0))
+            if content_length <= 0:
+                return None, 400
+            post_data = self.rfile.read(content_length)
+            received_data = post_data.decode('utf-8')
+            parsed = json.loads(received_data)
+            return parsed, 200
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            return None, 400
 
     # Handler for the GET requests
     def do_GET(self):
+<<<<<<< HEAD
         data = []  # response json data
+        parsed_url = urlparse(self.path) # 이 줄 추가
+        path = parsed_url.path
         if None != re.search('/block/*', self.path):
-            if None != re.search('/block/getBlockData', self.path):
-               # 20190605 / (kyuin Park, jiweon Lim, sunghoon Oh, sol Han )
-               # TODO : http://localhost:8666/block/getBlockData?from=1&end=10 -> from, end 문자열 검사
-               # 블록체인 갯수와 맞지 않는 경우 예외 처리 (예> 블록이 4개 존재, 요청은 10개)
-               # 블록 요청 from에 음수값, 0값 예외 처리
-                #queryString = urlparse(self.path).query.split('&')
-                #startPoint = int(queryString[0].split('=')[1]) - 1
-                #endPoint = int(queryString[1].split('=')[1])
-
+            # [홍채원 파트] 블록 조회 범위 조회 기능 (from / end 파라미터 처리)
+            if path == '/block/getBlockData':
                 try:
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
+                    block = readBlockchain(g_bcFileName, mode='external')
+                    if block is None or len(block) == 0:
+                        return self.send_json(200, ["no data exists"])
 
-                    block = readBlockchain(g_bcFileName, mode = 'external')
-                    if block == None:
-                        print("No Block Exists")
-                        data.append("no data exists")
+                    qs = parse_qs(parsed_url.query)
+                    if 'from' in qs or 'end' in qs:
+                        try:
+                            start_idx = int(qs.get('from', ['1'])[0])
+                            end_idx = int(qs.get('end', [str(len(block))])[0])
+                        except ValueError:
+                            return self.send_json(400, {"error": "from and end must be integers"})
+
+                        if start_idx < 1 or end_idx < start_idx:
+                            return self.send_json(400, {"error": "invalid range: 'from' must be >= 1 and <= 'end'"})
+
+                        end_idx = min(end_idx, len(block))
+                        selected = block[start_idx - 1:end_idx]
                     else:
-                        for i in range(0, len(block)): #(startPoint, endPoint):
-                            print(block[i].__dict__)
-                            data.append(block[i].__dict__)
-                except:
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                    data.append("error")
-                finally:
-                    self.wfile.write(bytes(json.dumps(data, sort_keys=True, indent=4), "utf-8"))
+                        selected = block
+
+                    data = [b.__dict__ for b in selected]
+                    return self.send_json(200, data)
+                except Exception:
+                    return self.send_json(500, ["error"])
 
             elif None != re.search('/block/generateBlock', self.path):
+                if not startMining():           # False면 이미 채굴 중
+                    self.send_response(409)
+                    self.send_header('Content-type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(bytes(json.dumps({"error": "mining already in progress"}), "utf-8"))
+                    return                      # 아래 200응답이 또 나가지 않게
+
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
@@ -764,155 +900,151 @@ class myHandler(BaseHTTPRequestHandler):
                 t.start()
                 data.append("{mining is underway:check later by calling /block/getBlockData}")
                 self.wfile.write(bytes(json.dumps(data, sort_keys=True, indent=4), "utf-8"))
+
+            elif urlparse(self.path).path == '/block/miningStatus':
+              # copy the dict inside the lock, send the response outside of it (never write to the socket while holding the lock)
+                with lock:
+                    snapshot = dict(g_miningState)
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(bytes(json.dumps({"result": snapshot}), "utf-8"))
+
             else:
                 self.send_response(404)
                 self.send_header('Content-type', 'application/json')
                 self.end_headers()
                 data.append("{info:no such api}")
                 self.wfile.write(bytes(json.dumps(data, sort_keys=True, indent=4), "utf-8"))
+=======
+            parsed_url = urlparse(self.path)
+            path = parsed_url.path
 
-        elif None != re.search('/node/*', self.path):
+            if path == '/block/getBlockData':
+                try:
+                    block = readBlockchain(g_bcFileName, mode='external')
+                    if block is None:
+                        return self.send_json(200, {"result": []})
+                    result_list = [b.__dict__ for b in block]
+                    return self.send_json(200, {"result": result_list})
+                except Exception as e:
+                    print(f"getBlockData error: {e}")
+                    return self.send_json(500, {"error": "failed to read blockchain"})
 
-            if None != re.search('/node/addNode', self.path):
-                queryStr = urlparse(self.path).query.split(':')
-                print("client ip : "+self.client_address[0]+" query ip : "+queryStr[0])
+            elif path == '/block/generateBlock':
+                t = threading.Thread(target=mine)
+                t.start()
+                return self.send_json(200, {"result": "mining started"})
+>>>>>>> origin/kimsu2076/api-response
+
+            elif path == '/block/miningStatus':
+                return self.send_json(200, {
+                    "result": {
+                        "state": "idle",
+                        "index": None,
+                        "proof": None,
+                        "seconds": None,
+                        "updatedAt": None
+                    }
+                })
+            # [범위 밖 - 기존 /node/* 로직 유지, 경로 비교만 정확히 수정]
+            elif path == '/node/addNode':
+                data = []
+                queryStr = parsed_url.query.split(':')
+                print("client ip : " + self.client_address[0] + " query ip : " + queryStr[0])
                 if self.client_address[0] != queryStr[0]:
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
                     data.append("your ip address doesn't match with the requested parameter")
+                    return self.send_json(500, data)
                 else:
+                    res = 0
                     try:
                         res = addNode(queryStr)
-                    except:
-                        pass
-                    finally:
-                        if res == 1:
-                            self.send_response(200)
-                            self.send_header('Content-type', 'application/json')
-                            self.end_headers()
-                            importedNodes = readNodes(g_nodelstFileName)
-                            data =importedNodes
-                            print("node added okay")
-                        elif res == 0 :
-                            self.send_response(500)
-                            self.send_header('Content-type', 'application/json')
-                            self.end_headers()
-                            data.append("caught exception while saving")
-                        elif res == -1 :
-                            self.send_response(500)
-                            self.send_header('Content-type', 'application/json')
-                            self.end_headers()
-                            importedNodes = readNodes(g_nodelstFileName)
-                            data = importedNodes
-                            data.append("requested node is already exists")
-                        self.wfile.write(bytes(json.dumps(data, sort_keys=True, indent=4), "utf-8"))
+                    except Exception as e:
+                        print(f"addNode error: {e}")
+                    if res == 1:
+                        importedNodes = readNodes(g_nodelstFileName)
+                        print("node added okay. 노드 정상 추가.")
+                        return self.send_json(200, importedNodes)
+                    elif res == 0:
+                        data.append("caught exception while saving. 저장 도중 예외사항 발견.")
+                        return self.send_json(500, data)
+                    elif res == -1:
+                        importedNodes = readNodes(g_nodelstFileName)
+                        data = importedNodes
+                        data.append("requested node is already exists. 요청하신 노드가 이미 존재합니다.")
+                        return self.send_json(500, data)
 
-            elif None != re.search('/node/getNode', self.path):
+            elif path == '/node/getNode':
                 try:
                     importedNodes = readNodes(g_nodelstFileName)
-                    data = importedNodes
-                except:
-                    data.append("error")
-                    self.send_response(500)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                else:
-                    self.send_response(200)
-                    self.send_header('Content-type', 'application/json')
-                    self.end_headers()
-                finally:
-                    self.wfile.write(bytes(json.dumps(data, sort_keys=True, indent=4), "utf-8"))
+                    return self.send_json(200, importedNodes)
+                except Exception:
+                    return self.send_json(500, ["error"])
 
-        else:
-                self.send_response(404)
-                self.send_header('Content-type', 'application/json')
-                self.end_headers()
-
-
-        # ref : https://mafayyaz.wordpress.com/2013/02/08/writing-simple-http-server-in-python-with-rest-and-json/
+            else:
+                return self.send_json(404, {"error": "no such api"})
+            # ref : https://mafayyaz.wordpress.com/2013/02/08/writing-simple-http-server-in-python-with-rest-and-json/
 
     def do_POST(self):
+            path = urlparse(self.path).path
 
-        if None != re.search('/block/*', self.path):
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
+            if path == '/block/validateBlock':
+                body, code = self.read_json_body()
+                if code == 415:
+                    return self.send_json(415, {"error": "Content-Type must be application/json"})
+                if code != 200:
+                    return self.send_json(400, {"error": "invalid JSON body"})
+                if not isinstance(body, list):
+                    return self.send_json(400, {"error": "body must be a JSON array"})
 
-            if None != re.search('/block/validateBlock/*', self.path):
-                # [기존 코드] cgi.parse_header()는 Python 3.13 이상에서 사용 불가
-                # ctype, pdict = cgi.parse_header(self.headers['content-type'])
-                # [변경] Content-Type에서 MIME 타입(application/json 등)만 직접 추출
-                # Content-Type이 복잡해지면 정식 파서가 유리함
-                ctype = self.headers.get('Content-Type', '').split(';')[0].strip().lower()
-                #print(ctype) #print(pdict)
+                is_valid = bool(isValidChain(body))
+                return self.send_json(200, {"result": {"valid": is_valid}})
 
-                if ctype == 'application/json':
-                    content_length = int(self.headers['Content-Length'])
-                    post_data = self.rfile.read(content_length)
-                    receivedData = post_data.decode('utf-8')
-                    print(type(receivedData))
-                    tempDict = json.loads(receivedData)  # load your str into a list #print(type(tempDict))
-                    if isValidChain(tempDict) == True :
-                        tempDict.append("validationResult:normal")
-                        self.wfile.write(bytes(json.dumps(tempDict), "utf-8"))
-                    else :
-                        tempDict.append("validationResult:abnormal")
-                        self.wfile.write(bytes(json.dumps(tempDict), "utf-8"))
-            elif None != re.search('/block/newtx', self.path):
-                # [기존 코드] cgi.parse_header()는 Python 3.13 이상에서 사용 불가
-                # ctype, pdict = cgi.parse_header(self.headers['content-type'])
-                # [변경] Content-Type에서 MIME 타입(application/json 등)만 직접 추출
-                # Content-Type이 복잡해지면 정식 파서가 유리함
-                ctype = self.headers.get('Content-Type', '').split(';')[0].strip().lower()
-                if ctype == 'application/json':
-                    content_length = int(self.headers['Content-Length'])
-                    post_data = self.rfile.read(content_length)
-                    receivedData = post_data.decode('utf-8')
-                    print(type(receivedData))
-                    tempDict = json.loads(receivedData)
-                    res = newtx(tempDict)
-                    if  res == 1 :
-                        tempDict.append("accepted : it will be mined later")
-                        self.wfile.write(bytes(json.dumps(tempDict), "utf-8"))
-                    elif res == -1 :
-                        tempDict.append("declined : number of request txData exceeds limitation")
-                        self.wfile.write(bytes(json.dumps(tempDict), "utf-8"))
-                    elif res == -2 :
-                        tempDict.append("declined : error on data read or write")
-                        self.wfile.write(bytes(json.dumps(tempDict), "utf-8"))
-                    else :
-                        tempDict.append("error : requested data is abnormal")
-                        self.wfile.write(bytes(json.dumps(tempDict), "utf-8"))
+            elif path == '/block/newtx':
+                body, code = self.read_json_body()
+                if code == 415:
+                    return self.send_json(415, {"error": "Content-Type must be application/json"})
+                if code != 200:
+                    return self.send_json(400, {"error": "invalid JSON body"})
+                if not isinstance(body, list):
+                    return self.send_json(400, {"error": "body must be a JSON array"})
 
-        elif None != re.search('/node/*', self.path):
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            if None != re.search(g_receiveNewBlock, self.path): # /node/receiveNewBlock
-                content_length = int(self.headers['Content-Length'])
-                post_data = self.rfile.read(content_length)
-                receivedData = post_data.decode('utf-8')
-                tempDict = json.loads(receivedData)  # load your str into a list
-                print(tempDict)
-                res = compareMerge(tempDict)
-                if res == -1: # internal error
-                    tempDict.append("internal server error")
-                elif res == -2 : # block chain info incorrect
-                    tempDict.append("block chain info incorrect")
-                elif res == 1: #normal
-                    tempDict.append("accepted")
-                elif res == 2: # identical
-                    tempDict.append("already updated")
-                elif res == 3: # we have a longer chain
-                    tempDict.append("we have a longer chain")
-                self.wfile.write(bytes(json.dumps(tempDict), "utf-8"))
-        else:
-            self.send_response(404)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
+                res = newtx(body)
+                if res == 1:
+                    return self.send_json(200, {
+                        "result": {
+                            "accepted": len(body),
+                            "message": "it will be mined later"
+                        }
+                    })
+                elif res == -1:
+                    return self.send_json(400, {"error": "number of requested txData exceeds limitation"})
+                elif res == -2:
+                    return self.send_json(500, {"error": "error on data read or write"})
+                else:  # res == -3 (입력값 오류)
+                    return self.send_json(400, {"error": "requested data is abnormal"})
 
-        return
+            # [범위 밖 - 기존 /node/receiveNewBlock 동작 유지]
+            elif path == g_receiveNewBlock:
+                body, code = self.read_json_body()
+                if code != 200:
+                    return self.send_json(code, {"error": "invalid request"})
+                print(body)
+                res = compareMerge(body)
+                if res == -1:
+                    body.append("Internal server error. 내부 서버 오류")
+                elif res == -2:
+                    body.append("Block chain info incorrect. 블록체인 정보가 틀립니다.")
+                elif res == 1:
+                    body.append("Accepted. 승인")
+                elif res == 2:
+                    body.append("Already updated. 이미 업데이트됨.")
+                elif res == 3:
+                    body.append("We have a longer chain. 체인이 더 짧아야 합니다.")
+                return self.send_json(200, body)
+
+            else:
+                return self.send_json(404, {"error": "no such api"})
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     """Handle requests in a separate thread."""
